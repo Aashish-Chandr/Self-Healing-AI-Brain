@@ -1,0 +1,157 @@
+---
+# ConfigMap for model server configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-server-config
+  namespace: ml-platform
+data:
+  MODEL_NAME: "fraud_detection"
+  MLFLOW_TRACKING_URI: "http://mlflow:5000"
+  POSTGRES_HOST: "postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "feature_store"
+  POSTGRES_USER: "mlops"
+  K8S_NAMESPACE: "ml-platform"
+  DRIFT_THRESHOLD_WARNING: "0.2"
+  DRIFT_THRESHOLD_CRITICAL: "0.25"
+
+---
+# Secret for sensitive credentials
+apiVersion: v1
+kind: Secret
+metadata:
+  name: model-server-secrets
+  namespace: ml-platform
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: "mlops_secret"
+  AWS_ACCESS_KEY_ID: "minioadmin"
+  AWS_SECRET_ACCESS_KEY: "minioadmin"
+
+---
+# Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fraud-detection-model-server
+  namespace: ml-platform
+  labels:
+    app: fraud-detection-model-server
+    version: "1.0.0"
+    component: model-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: fraud-detection-model-server
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: fraud-detection-model-server
+        version: "1.0.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: model-server
+          image: self-healing-ai/model-server:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: model-server-config
+            - secretRef:
+                name: model-server-secrets
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+
+---
+# Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: fraud-detection-model-server
+  namespace: ml-platform
+  labels:
+    app: fraud-detection-model-server
+spec:
+  selector:
+    app: fraud-detection-model-server
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+  type: ClusterIP
+
+---
+# HorizontalPodAutoscaler
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fraud-detection-model-server-hpa
+  namespace: ml-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fraud-detection-model-server
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300

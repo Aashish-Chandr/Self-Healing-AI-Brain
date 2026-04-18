@@ -1,0 +1,150 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-config
+  namespace: ml-platform
+data:
+  POSTGRES_DB: "feature_store"
+  POSTGRES_USER: "mlops"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-secret
+  namespace: ml-platform
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: "mlops_secret"
+
+---
+# ConfigMap containing the feature store init SQL
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init-sql
+  namespace: ml-platform
+data:
+  init.sql: |
+    CREATE TABLE IF NOT EXISTS transaction_features (
+        transaction_id      VARCHAR(64) PRIMARY KEY,
+        transaction_amount  DECIMAL(12, 2) NOT NULL,
+        hour_of_day         SMALLINT NOT NULL,
+        day_of_week         SMALLINT NOT NULL,
+        tx_count_last_1h    INTEGER NOT NULL DEFAULT 0,
+        tx_count_last_24h   INTEGER NOT NULL DEFAULT 0,
+        card_age_days       INTEGER NOT NULL DEFAULT 365,
+        account_age_days    INTEGER NOT NULL DEFAULT 365,
+        merchant_category   SMALLINT NOT NULL DEFAULT 0,
+        distance_from_home_km DECIMAL(10, 2) NOT NULL DEFAULT 0,
+        is_online_transaction SMALLINT NOT NULL DEFAULT 0,
+        is_foreign_transaction SMALLINT NOT NULL DEFAULT 0,
+        feature_v1          DECIMAL(10, 6) NOT NULL DEFAULT 0,
+        feature_v2          DECIMAL(10, 6) NOT NULL DEFAULT 0,
+        feature_v3          DECIMAL(10, 6) NOT NULL DEFAULT 0,
+        feature_v4          DECIMAL(10, 6) NOT NULL DEFAULT 0,
+        feature_v5          DECIMAL(10, 6) NOT NULL DEFAULT 0,
+        created_at          TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at          TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS prediction_log (
+        id                  BIGSERIAL PRIMARY KEY,
+        transaction_id      VARCHAR(64),
+        model_name          VARCHAR(128) NOT NULL,
+        model_version       VARCHAR(32) NOT NULL,
+        fraud_probability   DECIMAL(10, 6) NOT NULL,
+        is_fraud            BOOLEAN NOT NULL,
+        latency_ms          DECIMAL(10, 2),
+        created_at          TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS incident_log (
+        id              SERIAL PRIMARY KEY,
+        incident_type   VARCHAR(128) NOT NULL,
+        severity        VARCHAR(32) NOT NULL,
+        description     TEXT,
+        root_cause      TEXT,
+        action_taken    TEXT,
+        outcome         TEXT,
+        resolved_at     TIMESTAMP WITH TIME ZONE,
+        created_at      TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: ml-platform
+  labels:
+    app: postgres
+    component: feature-store
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - configMapRef:
+                name: postgres-config
+            - secretRef:
+                name: postgres-secret
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+            - name: init-sql
+              mountPath: /docker-entrypoint-initdb.d
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "mlops", "-d", "feature_store"]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "mlops", "-d", "feature_store"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: init-sql
+          configMap:
+            name: postgres-init-sql
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: ml-platform
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+  clusterIP: None  # Headless service for StatefulSet

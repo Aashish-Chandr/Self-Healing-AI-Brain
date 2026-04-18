@@ -1,0 +1,150 @@
+---
+# ServiceAccount for the agent (needs K8s API access)
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: self-healing-agent
+  namespace: ml-platform
+
+---
+# ClusterRole — agent needs to read/patch deployments across the namespace
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: self-healing-agent-role
+  namespace: ml-platform
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "configmaps", "services"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: self-healing-agent-binding
+  namespace: ml-platform
+subjects:
+  - kind: ServiceAccount
+    name: self-healing-agent
+    namespace: ml-platform
+roleRef:
+  kind: Role
+  name: self-healing-agent-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# Agent Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: self-healing-agent
+  namespace: ml-platform
+  labels:
+    app: self-healing-agent
+    component: agent
+spec:
+  replicas: 1  # Single agent instance
+  selector:
+    matchLabels:
+      app: self-healing-agent
+  template:
+    metadata:
+      labels:
+        app: self-healing-agent
+      annotations:
+        prometheus.io/scrape: "false"
+    spec:
+      serviceAccountName: self-healing-agent
+      containers:
+        - name: agent
+          image: self-healing-ai/agent:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: agent-config
+            - secretRef:
+                name: agent-secrets
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: post-mortems
+              mountPath: /app/post_mortems
+            - name: kubeconfig
+              mountPath: /root/.kube
+              readOnly: true
+      volumes:
+        - name: post-mortems
+          persistentVolumeClaim:
+            claimName: post-mortems-pvc
+        - name: kubeconfig
+          secret:
+            secretName: agent-kubeconfig
+            optional: true
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-config
+  namespace: ml-platform
+data:
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  KAFKA_TOPIC_ALERTS: "infra.alerts"
+  KAFKA_TOPIC_PIPELINE: "ml.pipeline.events"
+  KAFKA_TOPIC_PREDICTIONS: "ml.predictions.summary"
+  PROMETHEUS_URL: "http://prometheus:9090"
+  LOKI_URL: "http://loki:3100"
+  MLFLOW_TRACKING_URI: "http://mlflow:5000"
+  AIRFLOW_BASE_URL: "http://airflow-webserver:8080"
+  AIRFLOW_USERNAME: "admin"
+  QDRANT_HOST: "qdrant"
+  QDRANT_PORT: "6333"
+  QDRANT_COLLECTION: "incident_memory"
+  MODEL_NAME: "fraud_detection"
+  K8S_NAMESPACE: "ml-platform"
+  MODEL_SERVER_URL: "http://fraud-detection-model-server:8000"
+  OPENAI_MODEL: "gpt-4o"
+  APPROVAL_TIMEOUT_SECONDS: "600"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agent-secrets
+  namespace: ml-platform
+type: Opaque
+stringData:
+  OPENAI_API_KEY: "REPLACE_WITH_YOUR_KEY"
+  SLACK_BOT_TOKEN: "REPLACE_WITH_YOUR_TOKEN"
+  SLACK_SIGNING_SECRET: "REPLACE_WITH_YOUR_SECRET"
+  SLACK_ONCALL_CHANNEL: "#ml-oncall"
+  GITHUB_TOKEN: "REPLACE_WITH_YOUR_TOKEN"
+  GITHUB_REPO: "your-username/self-healing-ai-infra"
+  AIRFLOW_PASSWORD: "admin"
+  POSTGRES_HOST: "postgres"
+  POSTGRES_PASSWORD: "mlops_secret"
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: post-mortems-pvc
+  namespace: ml-platform
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

@@ -1,0 +1,124 @@
+groups:
+  - name: ml_model_alerts
+    interval: 30s
+    rules:
+      # ── Drift Alerts ──────────────────────────────────────────────────────
+      - alert: ModelDriftWarning
+        expr: model_prediction_drift_score > 0.2
+        for: 2m
+        labels:
+          severity: warning
+          team: mlops
+        annotations:
+          summary: "Model drift WARNING for {{ $labels.model_name }}"
+          description: >
+            PSI drift score {{ $value | humanize }} exceeds warning threshold 0.2
+            for model {{ $labels.model_name }}. Investigate data distribution shift.
+
+      - alert: ModelDriftCritical
+        expr: model_prediction_drift_score > 0.25
+        for: 1m
+        labels:
+          severity: critical
+          team: mlops
+        annotations:
+          summary: "Model drift CRITICAL for {{ $labels.model_name }}"
+          description: >
+            PSI drift score {{ $value | humanize }} exceeds critical threshold 0.25
+            for model {{ $labels.model_name }}. Immediate action required.
+
+      # ── Latency Alerts ────────────────────────────────────────────────────
+      - alert: ModelHighLatencyP95
+        expr: >
+          histogram_quantile(0.95,
+            rate(model_prediction_latency_seconds_bucket[5m])
+          ) > 0.5
+        for: 3m
+        labels:
+          severity: warning
+          team: mlops
+        annotations:
+          summary: "High p95 latency for {{ $labels.model_name }}"
+          description: >
+            p95 prediction latency {{ $value | humanizeDuration }} exceeds 500ms
+            for model {{ $labels.model_name }}.
+
+      - alert: ModelHighLatencyP99
+        expr: >
+          histogram_quantile(0.99,
+            rate(model_prediction_latency_seconds_bucket[5m])
+          ) > 1.0
+        for: 2m
+        labels:
+          severity: critical
+          team: mlops
+        annotations:
+          summary: "Critical p99 latency for {{ $labels.model_name }}"
+          description: >
+            p99 prediction latency {{ $value | humanizeDuration }} exceeds 1s.
+
+      # ── Error Rate Alerts ─────────────────────────────────────────────────
+      - alert: ModelHighErrorRate
+        expr: >
+          rate(http_requests_total{status=~"5.."}[5m])
+          / rate(http_requests_total[5m]) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+          team: mlops
+        annotations:
+          summary: "High error rate on model server"
+          description: "Error rate {{ $value | humanizePercentage }} exceeds 5%."
+
+      # ── Feature Store Alerts ──────────────────────────────────────────────
+      - alert: FeatureStoreErrors
+        expr: rate(feature_store_errors_total[5m]) > 0.1
+        for: 1m
+        labels:
+          severity: warning
+          team: mlops
+        annotations:
+          summary: "Feature store errors detected"
+          description: >
+            Feature store error rate {{ $value | humanize }}/s.
+            Possible schema change or connectivity issue.
+
+      # ── Kubernetes Alerts ─────────────────────────────────────────────────
+      - alert: PodCrashLoopBackOff
+        expr: >
+          kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff",
+            namespace="ml-platform"} == 1
+        for: 1m
+        labels:
+          severity: critical
+          team: mlops
+        annotations:
+          summary: "Pod {{ $labels.pod }} in CrashLoopBackOff"
+          description: >
+            Pod {{ $labels.pod }} in namespace {{ $labels.namespace }}
+            is in CrashLoopBackOff state.
+
+      - alert: DeploymentReplicasMismatch
+        expr: >
+          kube_deployment_spec_replicas{namespace="ml-platform"}
+          != kube_deployment_status_replicas_ready{namespace="ml-platform"}
+        for: 5m
+        labels:
+          severity: warning
+          team: mlops
+        annotations:
+          summary: "Deployment {{ $labels.deployment }} has replica mismatch"
+          description: >
+            Deployment {{ $labels.deployment }} has
+            {{ $value }} ready replicas but spec requires more.
+
+      # ── Model Server Down ─────────────────────────────────────────────────
+      - alert: ModelServerDown
+        expr: up{job="fraud-detection-model-server"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: mlops
+        annotations:
+          summary: "Model server is down"
+          description: "Fraud detection model server is not responding to scrapes."

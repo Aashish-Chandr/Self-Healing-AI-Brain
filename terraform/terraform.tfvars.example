@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars and fill in values
+# NEVER commit terraform.tfvars to git
+
+project_name        = "self-healing-ai"
+environment         = "production"
+aws_region          = "us-east-1"
+vpc_cidr            = "10.0.0.0/16"
+eks_cluster_version = "1.30"
+db_password         = "REPLACE_WITH_STRONG_PASSWORD"
+openai_api_key      = "REPLACE_WITH_YOUR_KEY"

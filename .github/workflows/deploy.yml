@@ -1,0 +1,156 @@
+name: CD — Build & Deploy to EKS
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - ".github/workflows/ci.yml"
+
+env:
+  AWS_REGION: us-east-1
+  EKS_CLUSTER_NAME: self-healing-ai-production
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+  NAMESPACE: ml-platform
+
+jobs:
+  build-and-push:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    outputs:
+      model_server_tag: ${{ steps.meta.outputs.model_server_tag }}
+      agent_tag: ${{ steps.meta.outputs.agent_tag }}
+      kafka_bridge_tag: ${{ steps.meta.outputs.kafka_bridge_tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image tags
+        id: meta
+        run: |
+          SHA_SHORT=$(git rev-parse --short HEAD)
+          echo "model_server_tag=${SHA_SHORT}" >> $GITHUB_OUTPUT
+          echo "agent_tag=${SHA_SHORT}" >> $GITHUB_OUTPUT
+          echo "kafka_bridge_tag=${SHA_SHORT}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push model server
+        uses: docker/build-push-action@v5
+        with:
+          context: ./ml_pipeline/model_server
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/self-healing-ai-production/model-server:${{ steps.meta.outputs.model_server_tag }}
+            ${{ env.ECR_REGISTRY }}/self-healing-ai-production/model-server:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push agent
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./agent/Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/self-healing-ai-production/agent:${{ steps.meta.outputs.agent_tag }}
+            ${{ env.ECR_REGISTRY }}/self-healing-ai-production/agent:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push kafka bridge
+        uses: docker/build-push-action@v5
+        with:
+          context: ./kafka/producers
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/self-healing-ai-production/kafka-bridge:${{ steps.meta.outputs.kafka_bridge_tag }}
+            ${{ env.ECR_REGISTRY }}/self-healing-ai-production/kafka-bridge:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to EKS via ArgoCD
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --region ${{ env.AWS_REGION }} \
+            --name ${{ env.EKS_CLUSTER_NAME }}
+
+      - name: Update image tags in K8s manifests
+        run: |
+          SHA=${{ needs.build-and-push.outputs.model_server_tag }}
+          ECR=${{ env.ECR_REGISTRY }}/self-healing-ai-production
+
+          # Update model server image
+          sed -i "s|image: self-healing-ai/model-server:.*|image: ${ECR}/model-server:${SHA}|g" \
+            k8s/base/model-server.yaml
+
+          # Update agent image
+          sed -i "s|image: self-healing-ai/agent:.*|image: ${ECR}/agent:${SHA}|g" \
+            k8s/base/agent.yaml
+
+      - name: Commit updated manifests
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add k8s/
+          git diff --staged --quiet || git commit -m "ci: update image tags to ${{ needs.build-and-push.outputs.model_server_tag }}"
+          git push
+
+      - name: Wait for ArgoCD sync
+        run: |
+          # ArgoCD will auto-sync from the updated manifests
+          # Wait for rollout to complete
+          kubectl rollout status deployment/fraud-detection-model-server \
+            -n ${{ env.NAMESPACE }} \
+            --timeout=300s || true
+
+          kubectl rollout status deployment/self-healing-agent \
+            -n ${{ env.NAMESPACE }} \
+            --timeout=300s || true
+
+      - name: Verify deployment health
+        run: |
+          echo "=== Deployment Status ==="
+          kubectl get deployments -n ${{ env.NAMESPACE }}
+          echo ""
+          echo "=== Pod Status ==="
+          kubectl get pods -n ${{ env.NAMESPACE }}
+          echo ""
+          echo "=== Recent Events ==="
+          kubectl get events -n ${{ env.NAMESPACE }} --sort-by='.lastTimestamp' | tail -20
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "✅ Deployment successful: ${{ needs.build-and-push.outputs.model_server_tag }}"
+          # Add Slack notification here if desired

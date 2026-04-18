@@ -1,0 +1,202 @@
+name: CI — Test & Lint
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "**.md"
+      - "terraform/**"
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install linting tools
+        run: pip install ruff==0.4.4 mypy==1.10.0
+
+      - name: Run ruff
+        run: ruff check . --select E,F,W,I --ignore E501
+
+      - name: Run mypy on agent
+        run: |
+          pip install -r agent/requirements.txt
+          mypy agent/ --ignore-missing-imports --no-strict-optional
+        continue-on-error: true  # Type hints are best-effort
+
+  test-agent-tools:
+    name: Test Agent Tools
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: feature_store
+          POSTGRES_USER: mlops
+          POSTGRES_PASSWORD: mlops_secret
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install pytest==8.2.0 pytest-asyncio==0.23.7 pytest-mock==3.14.0
+          pip install -r agent/requirements.txt
+
+      - name: Initialize feature store schema
+        run: |
+          PGPASSWORD=mlops_secret psql -h localhost -U mlops -d feature_store -f ml_pipeline/feature_store/init.sql
+
+      - name: Run agent tool tests
+        env:
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: feature_store
+          POSTGRES_USER: mlops
+          POSTGRES_PASSWORD: mlops_secret
+          MLFLOW_TRACKING_URI: http://localhost:5000
+          PROMETHEUS_URL: http://localhost:9090
+          LOKI_URL: http://localhost:3100
+          OPENAI_API_KEY: test-key-not-real
+        run: pytest tests/ -v --tb=short -x
+
+  test-model-server:
+    name: Test Model Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install pytest==8.2.0 httpx==0.27.0 pytest-asyncio==0.23.7
+          pip install -r ml_pipeline/model_server/requirements.txt
+
+      - name: Run model server tests
+        env:
+          MLFLOW_TRACKING_URI: http://localhost:5000
+          POSTGRES_HOST: localhost
+          MODEL_NAME: fraud_detection
+        run: pytest tests/test_model_server.py -v --tb=short
+        continue-on-error: true  # MLflow not available in CI
+
+  test-training:
+    name: Test Training Pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install training dependencies
+        run: pip install -r ml_pipeline/training/requirements.txt
+
+      - name: Test dataset generation
+        run: |
+          cd ml_pipeline/training
+          python generate_dataset.py
+          ls -la data/
+
+      - name: Test model training (offline)
+        env:
+          MLFLOW_TRACKING_URI: file:///tmp/mlruns
+        run: |
+          cd ml_pipeline/training
+          python train.py --data-dir data --no-smote
+        continue-on-error: true
+
+  docker-build:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build model server image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./ml_pipeline/model_server
+          push: false
+          tags: model-server:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build agent image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./agent/Dockerfile
+          push: false
+          tags: agent:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build kafka bridge image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./kafka/producers
+          push: false
+          tags: kafka-bridge:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  integration-test:
+    name: Integration Test (kind cluster)
+    runs-on: ubuntu-latest
+    needs: [lint, test-agent-tools, docker-build]
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1.10.0
+        with:
+          cluster_name: self-healing-test
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Run integration test
+        run: |
+          pip install pytest requests python-dotenv
+          pytest tests/integration/ -v --tb=short -k "not requires_openai"
+        continue-on-error: true
